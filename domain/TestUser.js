@@ -1,25 +1,11 @@
-let previousNodeEnv = process.env.NODE_ENV
-process.env.NODE_ENV = 'test' //this is needed to get the install file from chromedriver/install
-process.env.DETECT_CHROMEDRIVER_VERSION = true
-const ChromedriverInstaller = require('chromedriver/install')
-process.env.NODE_ENV = previousNodeEnv
-
 const { asyncFindAll } = require('async-javascript')
-const { Builder, By, Key, until } = require('selenium-webdriver')
-const chrome = require('selenium-webdriver/chrome')
-const fs = require('node:fs')
-const os = require('node:os')
-const path = require('node:path')
+const { By } = require('selenium-webdriver')
+const { startChrome, isStaleElementError, isDetached } = require('../libraries/browser')
 const RecreatedElements = require('./RecreatedElements')
-let isChromedriverInstalled = false
 
 const STABILITY_PERIOD_MS = 200
 const STABILITY_POLL_MS = 25
 const STABILITY_TIMEOUT_MS = 10000
-
-function isStaleElementError (error) {
-  return error.name === 'StaleElementReferenceError'
-}
 
 function sleep (ms) {
   return new Promise(resolve => setTimeout(resolve, ms))
@@ -46,39 +32,9 @@ async function staysAttached (element) {
   return !await isDetached(element)
 }
 
-async function isDetached (element) {
-  try {
-    await element.isEnabled()
-    return false
-  } catch (error) {
-    if (isStaleElementError(error)) return true
-    throw error
-  }
-}
-
 async function typeInto (input, value) {
   await input.clear()
   await input.sendKeys(value)
-}
-
-async function retryOnStaleElement(fn, maxRetries = 5) {
-  let lastError
-  for (let i = 0; i < maxRetries; i++) {
-    try {
-      return await fn()
-    } catch (error) {
-      if (error.name === 'StaleElementReferenceError' || error.name === 'ElementNotInteractableError') {
-        lastError = error
-        if (i < maxRetries - 1) {
-          const delay = 200 * (i + 1)
-          await new Promise(resolve => setTimeout(resolve, delay))
-        }
-        continue
-      }
-      throw error
-    }
-  }
-  throw lastError
 }
 
 async function isVisibleToUser(element) {
@@ -142,13 +98,12 @@ async function getListItems (list) {
 }
 
 module.exports = async function (testUserOptions) {
-  let _testUserOptions = testUserOptions ?? {showBrowser: false}
-  let _showBrowser = _testUserOptions.showBrowser
-  let userDataDir
+  const { showBrowser } = testUserOptions ?? {}
   let closed = false
   const recreatedElements = RecreatedElements()
 
-  const driver = await getDriver()
+  const chrome = await startChrome({ showBrowser })
+  const driver = chrome.driver
 
   const instance = Object.freeze({
     open,
@@ -168,17 +123,15 @@ module.exports = async function (testUserOptions) {
 
   async function doAction (description) {
     await waitFor(noRunningProgress.bind(this))
-    await retryOnStaleElement(async () => {
-      const option = await stableElement({
-        find: () => findActionFor(description),
-        name: description,
-        interaction: 'click'
-      })
-
-      if (!option) throw new Error(`"${description}" not found`)
-
-      await option.click()
+    const option = await stableElement({
+      find: () => findActionFor(description),
+      name: description,
+      interaction: 'click'
     })
+
+    if (!option) throw new Error(`"${description}" not found`)
+
+    await option.click()
   }
 
   function findActionFor (description) {
@@ -208,7 +161,7 @@ module.exports = async function (testUserOptions) {
 
   async function set (property, value) {
     await waitFor(noRunningProgress.bind(this))
-    await retryOnStaleElement(() => writeUntilItStays(property, value))
+    await writeUntilItStays(property, value)
   }
 
   // A person whose text vanishes because the field was replaced types it again
@@ -226,12 +179,8 @@ module.exports = async function (testUserOptions) {
 
   async function get (property) {
     await waitFor(noRunningProgress.bind(this))
-    return await retryOnStaleElement(async () => {
-      const relatedInput = await stablePropertyInput(property, 'read')
-      const relatedInputValue = await relatedInput.getAttribute('value')
-
-      return relatedInputValue
-    })
+    const relatedInput = await stablePropertyInput(property, 'read')
+    return relatedInput.getAttribute('value')
   }
 
   async function getInputLookingForLabels(property){
@@ -431,45 +380,9 @@ module.exports = async function (testUserOptions) {
   async function close () {
     if (closed) return
     closed = true
-    await driver.quit()
-    fs.rmSync(userDataDir, { recursive: true, force: true })
+    await chrome.quit()
     const report = recreatedElements.report()
     if (report) throw new Error(report)
-  }
-
-  async function ensureChromeDriverIsInstalled(){
-    if(!isChromedriverInstalled){
-      const installer = new ChromedriverInstaller()
-      await installer.install()
-      isChromedriverInstalled = true
-    }
-  }
-
-  async function getDriver (retries) {
-    await ensureChromeDriverIsInstalled()
-    var retries = (retries == undefined) ? 3 : retries
-    let newDriver
-    try {
-      userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'html-e2e-'))
-      let options = new chrome.Options()
-      options.addArguments('--user-data-dir=' + userDataDir)
-      if(!_showBrowser) options.addArguments('--headless')
-      newDriver = await new Builder()
-        .forBrowser('chrome')
-        .setChromeOptions(options)
-        .build()
-      return newDriver
-    } catch (e) {
-      // TODO implement abstract retry mechanism
-      if (retries == 0) throw e
-
-      return new Promise(function (resolve) {
-        setTimeout(async function () {
-          console.log('Error intializing webdriver. Retrying (Remaining retries: ', retries - 1, ')')
-          resolve(getDriver(retries - 1))
-        }, 200)
-      })
-    }
   }
 
   return instance
