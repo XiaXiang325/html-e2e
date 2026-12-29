@@ -4,6 +4,7 @@ const PEOPLE_WITHOUT_SCREEN_READER = 'people who do not use a screen reader'
 
 const CANDIDATES_SCRIPT = String.raw`
   const kind = arguments[0]
+  const where = arguments[1] || document
 
   function perceivable (element) {
     if (!element.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return false
@@ -49,8 +50,22 @@ const CANDIDATES_SCRIPT = String.raw`
     }
   }
 
+  function columnHeaders (element) {
+    const cell = element.closest('td')
+    const header = cell && cell.closest('table').querySelectorAll('thead th')[cell.cellIndex]
+    return header ? [header] : []
+  }
+
+  // Screen readers announce the column header when entering a cell, unless
+  // the header is removed from them.
+  function announcedHeader (headers) {
+    const announced = headers.filter(header => !header.closest('[aria-hidden="true"]') && header.checkVisibility({ visibilityProperty: true }))
+    return announced.map(header => header.textContent).join(' ')
+  }
+
   function describeField (element) {
     const labels = [...element.labels]
+    const headers = columnHeaders(element)
     return {
       element,
       perceivable: perceivable(element),
@@ -58,19 +73,21 @@ const CANDIDATES_SCRIPT = String.raw`
       visibleNames: [
         ...labels.filter(perceivable).map(visibleText),
         ...attributes(element, 'placeholder'),
-        ...referenced(element).filter(perceivable).map(visibleText)
+        ...referenced(element).filter(perceivable).map(visibleText),
+        ...headers.filter(perceivable).map(visibleText)
       ],
       tooltips: [],
       onlyHeardNames: attributes(element, 'aria-label'),
       hiddenTexts: [],
-      allText: [...labels.map(label => label.textContent), ...attributes(element, 'placeholder', 'aria-label'), ...referenced(element).map(target => target.textContent)]
+      heardWithoutName: announcedHeader(headers),
+      allText: [...labels.map(label => label.textContent), ...attributes(element, 'placeholder', 'aria-label'), ...referenced(element).map(target => target.textContent), ...headers.map(header => header.textContent)]
     }
   }
 
   if (kind === 'action') {
-    return [...document.querySelectorAll('button, a, input[type=button], input[type=submit]')].map(describeAction)
+    return [...where.querySelectorAll('button, a, input[type=button], input[type=submit]')].map(describeAction)
   }
-  return [...document.querySelectorAll('textarea, input:not([type]), input[type=text], input[type=password], input[type=email], input[type=search], input[type=number], input[type=tel], input[type=url]')].map(describeField)
+  return [...where.querySelectorAll('textarea, input:not([type]), input[type=text], input[type=password], input[type=email], input[type=search], input[type=number], input[type=tel], input[type=url]')].map(describeField)
 `
 
 const LABELS_WITHOUT_FIELD_SCRIPT = `
@@ -80,7 +97,7 @@ const LABELS_WITHOUT_FIELD_SCRIPT = `
 `
 
 function normalize (text) {
-  return (text ?? '')
+  return text
     .toLowerCase()
     .replace(/\s+/g, ' ')
     .trim()
@@ -93,15 +110,23 @@ function hiddenTextIsHeard (heard, name) {
 }
 
 module.exports = function NamedElements (driver) {
-  async function usable ({ kind, name }) {
-    for (const candidate of await candidatesNamed({ kind, name })) {
+  async function usable ({ kind, name, within }) {
+    for (const candidate of await candidatesNamed({ kind, name, within })) {
       const perception = await perceptionOf(candidate, name)
       if (perception.usable) return { element: candidate.element, ...perception }
     }
   }
 
-  async function hiddenFrom ({ kind, name }) {
-    for (const candidate of await candidatesNamed({ kind, name })) {
+  async function allUsable ({ kind, name, within }) {
+    const elements = []
+    for (const candidate of await candidatesNamed({ kind, name, within })) {
+      if ((await perceptionOf(candidate, name)).usable) elements.push(candidate.element)
+    }
+    return elements
+  }
+
+  async function hiddenFrom ({ kind, name, within }) {
+    for (const candidate of await candidatesNamed({ kind, name, within })) {
       const perception = await perceptionOf(candidate, name)
       if (perception.hiddenFrom) return perception.hiddenFrom
     }
@@ -112,21 +137,21 @@ module.exports = function NamedElements (driver) {
     return labels.find(label => normalize(label) === normalize(name))
   }
 
-  async function candidatesNamed ({ kind, name }) {
-    const candidates = await driver.executeScript(CANDIDATES_SCRIPT, kind)
+  async function candidatesNamed ({ kind, name, within }) {
+    const candidates = await driver.executeScript(CANDIDATES_SCRIPT, kind, within)
     return candidates
       .filter(candidate => !candidate.disabled)
       .filter(candidate => candidate.allText.some(text => normalize(text).includes(normalize(name))))
   }
 
-  return Object.freeze({ usable, hiddenFrom, labelWithoutField })
+  return Object.freeze({ usable, allUsable, hiddenFrom, labelWithoutField })
 }
 
 // A name counts when people looking at the page and people using a screen
 // reader both get it; a title counts too, as both can reach it.
 async function perceptionOf (candidate, name) {
   const matches = text => normalize(text) === normalize(name)
-  const heard = await candidate.element.getAccessibleName()
+  const heard = await candidate.element.getAccessibleName() || candidate.heardWithoutName || ''
   const seen = candidate.perceivable && candidate.visibleNames.some(matches)
 
   if (candidate.perceivable && candidate.tooltips.some(matches)) return { usable: true }

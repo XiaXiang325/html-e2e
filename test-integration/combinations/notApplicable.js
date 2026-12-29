@@ -1,9 +1,9 @@
-const everyElement = () => true
 const actions = element => element.kind === 'action'
 const fields = element => element.kind === 'field'
 const inputButtons = element => element.description.startsWith('input ')
 const allBut = include => element => !include(element)
 const namedBy = way => element => element.namedBy === way
+const inATableRow = element => element.description.endsWith('in a table row')
 
 module.exports = [
   {
@@ -22,7 +22,7 @@ module.exports = [
     reason: 'A field is named by its label or placeholder; other ways of naming a field are issue #450'
   },
   {
-    situation: /^it shows only an (icon whose svg title|image|icon and its name is visually hidden text)/,
+    situation: /^it shows only an (icon whose svg title|image|icon and its name is (visually hidden|hidden) text)/,
     elements: inputButtons,
     reason: 'An input button can only show text in its value, not an image or other elements'
   },
@@ -37,8 +37,23 @@ module.exports = [
     reason: 'Reading a field or checking that an action is available does not focus anything'
   },
   {
-    situation: 'two elements have the same name',
-    elements: everyElement,
-    reason: 'Not decided yet: should the user use the first one, or report that the name is ambiguous?'
+    situation: 'the page removes it as soon as the user presses it',
+    elements: fields,
+    reason: 'Fields are written in, not pressed'
+  },
+  {
+    situation: 'the page does not have it',
+    elements: element => inATableRow(element) && element.isInATable,
+    reason: 'Without the table there is no row to read from'
+  },
+  {
+    situation: /^two elements have the same name/,
+    interactions: ['doAction', 'mustBeAbleTo', 'set'],
+    reason: 'Not decided yet: pressing or writing in only one of them changes what happens'
+  },
+  {
+    situation: /^two elements have the same name/,
+    elements: inATableRow,
+    reason: 'A row has one cell per column, so its own names do not repeat'
   }
 ]

@@ -3,10 +3,24 @@ const { startChrome, isStaleElementError, isDetached } = require('../libraries/b
 const RecreatedElements = require('./RecreatedElements')
 const NamedElements = require('./NamedElements')
 const PartiallyPerceivedNames = require('./PartiallyPerceivedNames')
+const SharedNames = require('./SharedNames')
 
 const STABILITY_PERIOD_MS = 200
 const STABILITY_POLL_MS = 25
 const STABILITY_TIMEOUT_MS = 10000
+
+const MISSING = {
+  page: "Missing which page the user wants to open, e.g. open('http://localhost:3000')",
+  action: "Missing what the user wants to do, e.g. doAction('save')",
+  ability: "Missing what the user should be able to do, e.g. mustBeAbleTo('save')",
+  reading: "Missing what the user wants to read, e.g. get('email')",
+  writingPlace: "Missing where the user wants to write, e.g. set('email', 'ana@example.com')",
+  writingText: property => `Missing what the user wants to write in "${property}", e.g. set('${property}', 'some text')`
+}
+
+function mustBeSaid (argument, missing) {
+  if (argument === undefined || argument === null || String(argument).trim() === '') throw new Error(missing)
+}
 
 function sleep (ms) {
   return new Promise(resolve => setTimeout(resolve, ms))
@@ -45,41 +59,6 @@ async function isVisibleToUser(element) {
   return rect.width > 1 || rect.height > 1
 }
 
-function makeRowObject (rowElement, headers) {
-  return {
-    get: async function (property) {
-      const columnIndex = headers.indexOf(property.trim().toLowerCase())
-      const cells = await rowElement.findElements(By.css('td'))
-      const cell = cells[columnIndex]
-      const inputs = await cell.findElements(By.css('input'))
-      if (inputs.length > 0) return inputs[0].getAttribute('value')
-      return cell.getText()
-    },
-    set: async function (property, value) {
-      const columnIndex = headers.indexOf(property.trim().toLowerCase())
-      const cells = await rowElement.findElements(By.css('td'))
-      const inputs = await cells[columnIndex].findElements(By.css('input'))
-      await inputs[0].clear()
-      await inputs[0].sendKeys(value)
-    },
-    doAction: async function (text) {
-      const buttons = await rowElement.findElements(By.css('button'))
-      for (const button of buttons) {
-        if ((await button.getText()).trim().toLowerCase() === text.trim().toLowerCase()) {
-          return button.click()
-        }
-      }
-      const links = await rowElement.findElements(By.css('a'))
-      for (const link of links) {
-        if ((await link.getText()).trim().toLowerCase() === text.trim().toLowerCase()) {
-          return link.click()
-        }
-      }
-      throw new Error(`Action "${text}" not found in row`)
-    }
-  }
-}
-
 async function getTableHeaders (table) {
   const headers = await table.findElements(By.css('thead th'))
   const texts = []
@@ -98,11 +77,24 @@ async function getListItems (list) {
   return texts
 }
 
+async function textOfCellWithoutField (row, headers, property) {
+  const column = headers.indexOf(property.trim().toLowerCase())
+  if (column === -1) return undefined
+  const cell = (await (await row()).findElements(By.css('td')))[column]
+  if (!cell || (await cell.findElements(By.css('input, textarea'))).length > 0) return undefined
+  return cell.getText()
+}
+
+function thePage () {
+  return undefined
+}
+
 module.exports = async function (testUserOptions) {
   const { showBrowser } = testUserOptions ?? {}
   let closed = false
   const recreatedElements = RecreatedElements()
   const partiallyPerceivedNames = PartiallyPerceivedNames()
+  const sharedNames = SharedNames()
 
   const chrome = await startChrome({ showBrowser })
   const driver = chrome.driver
@@ -121,33 +113,49 @@ module.exports = async function (testUserOptions) {
   })
 
   async function open (url) {
+    mustBeSaid(url, MISSING.page)
     await driver.get(url)
   }
 
-  async function doAction (description) {
+  function doAction (description) {
+    return doActionWithin({ description, notFound: `"${description}" not found` })
+  }
+
+  async function doActionWithin ({ description, within = thePage, notFound }) {
+    mustBeSaid(description, MISSING.action)
     await waitFor(noRunningProgress.bind(this))
-    const option = await stableElement({
-      find: () => findActionFor(description),
-      name: description,
-      interaction: 'click'
-    })
+    const find = () => findActionFor(description, within)
+    const option = await stableElement({ find, name: description, interaction: 'click' })
 
-    if (!option) throw await notFoundError({ kind: 'action', name: description, message: `"${description}" not found` })
+    if (!option) throw await notFoundError({ kind: 'action', name: description, within, message: notFound })
 
-    await clickUntilItTakes(option, description)
+    await clickUntilItTakes(option, description, find)
+  }
+
+  // A row is found again on every use: a person still sees the same row
+  // when the page redraws the table.
+  function makeRowObject (row, headers) {
+    return {
+      get: async property => {
+        mustBeSaid(property, MISSING.reading)
+        return await textOfCellWithoutField(row, headers, property) ?? getWithin({ property, within: row })
+      },
+      set: (property, value) => setWithin({ property, value, within: row }),
+      doAction: description => doActionWithin({ description, within: row, notFound: `Action "${description}" not found in row` })
+    }
   }
 
   // A click only happens if the button pressed is the one released. When the
   // page replaces it on press, a person sees nothing happen and clicks again.
-  async function clickUntilItTakes (option, description) {
+  async function clickUntilItTakes (option, description, find) {
     const deadline = Date.now() + STABILITY_TIMEOUT_MS
     let element = option
     await press(element)
     while (await isDetached(element) && Date.now() < deadline) {
       await release()
+      element = await stableElement({ find, name: description, interaction: 'click' })
+      if (!element) throw new Error(`"${description}" disappeared when the user pressed it`)
       recreatedElements.note({ name: description, interaction: 'click' })
-      element = await stableElement({ find: () => findActionFor(description), name: description, interaction: 'click' })
-      if (!element) throw await notFoundError({ kind: 'action', name: description, message: `"${description}" not found` })
       await press(element)
     }
     await release()
@@ -161,18 +169,18 @@ module.exports = async function (testUserOptions) {
     return driver.actions().release().perform()
   }
 
-  async function findActionFor (description) {
-    return usableElement({ kind: 'action', name: description })
+  async function findActionFor (description, within) {
+    return usableElement({ kind: 'action', name: description, within })
   }
 
-  async function usableElement ({ kind, name }) {
-    const match = await waitFor(() => namedElements.usable({ kind, name }))
+  async function usableElement ({ kind, name, within = thePage }) {
+    const match = await waitFor(async () => namedElements.usable({ kind, name, within: await within() }))
     if (match?.leftOut) partiallyPerceivedNames.note({ name, leftOut: match.leftOut, heard: match.heard })
     return match?.element
   }
 
-  async function notFoundError ({ kind, name, message }) {
-    const hiddenFrom = await namedElements.hiddenFrom({ kind, name })
+  async function notFoundError ({ kind, name, within = thePage, message }) {
+    const hiddenFrom = await namedElements.hiddenFrom({ kind, name, within: await within() })
     if (hiddenFrom) return new Error(`${message}: "${name}" is on the page but hidden from ${hiddenFrom}`)
     return new Error(message)
   }
@@ -194,40 +202,66 @@ module.exports = async function (testUserOptions) {
     return (progressTags.length == 0)
   }
 
-  async function set (property, value) {
+  function set (property, value) {
+    return setWithin({ property, value })
+  }
+
+  async function setWithin ({ property, value, within }) {
+    mustBeSaid(property, MISSING.writingPlace)
+    if (value === undefined || value === null) throw new Error(MISSING.writingText(property))
     await waitFor(noRunningProgress.bind(this))
-    await writeUntilItStays(property, value)
+    await writeUntilItStays(property, value, within)
   }
 
   // A person whose text vanishes because the field was replaced types it again
   // in the new field; the replacement itself is still a defect to report.
-  async function writeUntilItStays (property, value) {
+  async function writeUntilItStays (property, value, within) {
     const deadline = Date.now() + STABILITY_TIMEOUT_MS
-    let input = await stablePropertyInput(property, 'write')
+    let input = await stablePropertyInput(property, 'write', within)
     if (await cannotBeWritten(input)) throw new Error(`User is not able to write in "${property}"`)
     await typeInto(input, value)
     while (await isDetached(input) && Date.now() < deadline) {
       recreatedElements.note({ name: property, interaction: 'write' })
-      input = await stablePropertyInput(property, 'write')
+      input = await stablePropertyInput(property, 'write', within)
       await typeInto(input, value)
     }
   }
 
-  async function get (property) {
+  function get (property) {
+    return getWithin({ property })
+  }
+
+  async function getWithin ({ property, within }) {
+    mustBeSaid(property, MISSING.reading)
     await waitFor(noRunningProgress.bind(this))
-    const relatedInput = await stablePropertyInput(property, 'read')
-    return relatedInput.getAttribute('value')
+    const relatedInput = await stablePropertyInput(property, 'read', within)
+    const value = await relatedInput.getAttribute('value')
+    await checkItIsTheOnlyValueNamed({ property, value, within })
+    return value
   }
 
-  function stablePropertyInput (property, interaction) {
-    return stableElement({ find: () => getPropertyInput(property), name: property, interaction })
+  // Several fields with the same name and value give the same answer whichever
+  // is read; with different values no answer can be the right one.
+  async function checkItIsTheOnlyValueNamed ({ property, value, within = thePage }) {
+    const fields = await namedElements.allUsable({ kind: 'field', name: property, within: await within() })
+    if (fields.length < 2) return
+    const values = await Promise.all(fields.map(field => field.getAttribute('value')))
+    if (values.some(other => other !== value)) {
+      const shown = values.map(other => '"' + other + '"').join(', ')
+      throw new Error(`Several "${property}" show different values: ${shown}. The user cannot know which one to read`)
+    }
+    sharedNames.note({ name: property, count: fields.length, value })
   }
 
-  async function getPropertyInput (property) {
+  function stablePropertyInput (property, interaction, within) {
+    return stableElement({ find: () => getPropertyInput(property, within), name: property, interaction })
+  }
+
+  async function getPropertyInput (property, within) {
     const labelWithoutField = await namedElements.labelWithoutField(property)
     if (labelWithoutField) throw new Error(`Missing input field for label "${labelWithoutField}"`)
-    const input = await usableElement({ kind: 'field', name: property })
-    if (!input) throw await notFoundError({ kind: 'field', name: property, message: `Property "${property}" not found` })
+    const input = await usableElement({ kind: 'field', name: property, within })
+    if (!input) throw await notFoundError({ kind: 'field', name: property, within, message: `Property "${property}" not found` })
     return input
   }
 
@@ -252,11 +286,11 @@ module.exports = async function (testUserOptions) {
 
   async function getAll (label) {
     if (label) {
-      const matchingTable = await findTableByCaption(label)
+      const matchingTable = await stableElement({ find: () => findTableByCaption(label), name: label, interaction: 'read' })
       if (matchingTable) {
         const headers = await getTableHeaders(matchingTable)
         const rows = await matchingTable.findElements(By.css('tbody tr'))
-        return rows.map(row => makeRowObject(row, headers))
+        return rows.map((_, index) => makeRowObject(() => rowOf(label, index), headers))
       }
     }
 
@@ -272,6 +306,11 @@ module.exports = async function (testUserOptions) {
     if (matchingList) return getListItems(matchingList)
 
     throw new Error(`"${label}" not found`)
+  }
+
+  async function rowOf (tableLabel, index) {
+    const table = await findTableByCaption(tableLabel)
+    return (await table.findElements(By.css('tbody tr')))[index]
   }
 
   async function findTableByCaption (label) {
@@ -309,6 +348,7 @@ module.exports = async function (testUserOptions) {
   }
 
   async function mustBeAbleTo (description) {
+    mustBeSaid(description, MISSING.ability)
     await waitFor(noRunningProgress.bind(this))
     const option = await stableElement({
       find: () => findActionFor(description),
@@ -323,7 +363,7 @@ module.exports = async function (testUserOptions) {
     if (closed) return
     closed = true
     await chrome.quit()
-    const reports = [recreatedElements.report(), partiallyPerceivedNames.report()].filter(Boolean)
+    const reports = [recreatedElements.report(), partiallyPerceivedNames.report(), sharedNames.report()].filter(Boolean)
     if (reports.length > 0) throw new Error(reports.join('\n\n'))
   }
 
