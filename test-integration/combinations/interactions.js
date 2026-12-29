@@ -1,0 +1,50 @@
+const { expect } = require('chai')
+const expectToThrow = require('expect-to-throw')
+const { FIELD_VALUE } = require('./elements')
+const { NAME, FINDS_AND_USES_IT, DOES_NOT_FIND_IT, FINDS_IT_BUT_CANNOT_WRITE_IN_IT, CANNOT_USE_IT_BECAUSE_IT_IS_HIDDEN } = require('./situations')
+
+const HIDDEN = `"${NAME}" is on the page but hidden`
+
+const NEW_VALUE = 'new value'
+
+const interactions = [
+  {
+    name: 'doAction',
+    on: 'action',
+    [FINDS_AND_USES_IT]: async (user, { name = NAME } = {}) => {
+      await user.doAction(name)
+      expect(await user.get('result'), `Doing "${name}" should take effect once the page has finished loading`).to.equal('clicked')
+    },
+    [DOES_NOT_FIND_IT]: user => expectToThrow(`"${NAME}" not found`, () => user.doAction(NAME)),
+    [CANNOT_USE_IT_BECAUSE_IT_IS_HIDDEN]: user => expectToThrow(HIDDEN, () => user.doAction(NAME))
+  },
+  {
+    name: 'mustBeAbleTo',
+    on: 'action',
+    [FINDS_AND_USES_IT]: (user, { name = NAME } = {}) => user.mustBeAbleTo(name),
+    [DOES_NOT_FIND_IT]: user => expectToThrow(`User is not able to ${NAME}`, () => user.mustBeAbleTo(NAME)),
+    [CANNOT_USE_IT_BECAUSE_IT_IS_HIDDEN]: user => expectToThrow(HIDDEN, () => user.mustBeAbleTo(NAME))
+  },
+  {
+    name: 'get',
+    on: 'field',
+    [FINDS_AND_USES_IT]: async (user, { name = NAME, value = FIELD_VALUE } = {}) => {
+      expect(await user.get(name), `Reading "${name}" should give what the field shows once the page has finished loading`).to.equal(value)
+    },
+    [DOES_NOT_FIND_IT]: user => expectToThrow(`Property "${NAME}" not found`, () => user.get(NAME)),
+    [CANNOT_USE_IT_BECAUSE_IT_IS_HIDDEN]: user => expectToThrow(HIDDEN, () => user.get(NAME))
+  },
+  {
+    name: 'set',
+    on: 'field',
+    [FINDS_AND_USES_IT]: async (user, { name = NAME, value = NEW_VALUE } = {}) => {
+      await user.set(name, value)
+      expect(await user.get(name), `What the user writes in "${name}" should stay in the field`).to.equal(value)
+    },
+    [DOES_NOT_FIND_IT]: user => expectToThrow(`Property "${NAME}" not found`, () => user.set(NAME, NEW_VALUE)),
+    [CANNOT_USE_IT_BECAUSE_IT_IS_HIDDEN]: user => expectToThrow(HIDDEN, () => user.set(NAME, NEW_VALUE)),
+    [FINDS_IT_BUT_CANNOT_WRITE_IN_IT]: user => expectToThrow(`User is not able to write in "${NAME}"`, () => user.set(NAME, NEW_VALUE))
+  }
+]
+
+module.exports = { interactions }
